@@ -1,17 +1,38 @@
 import { useState } from 'react'
 
-// Sends one message to our own server, which talks to the model.
-async function askAgent(message) {
+// Sends one message to our server and calls onEvent for each streamed JSON line.
+async function askAgent(message, onEvent) {
   const response = await fetch('/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message }),
   })
-  const body = await response.json().catch(() => ({}))
   if (!response.ok) {
+    const body = await response.json().catch(() => ({}))
     throw new Error(body.error ?? 'The server did not answer. Is it running?')
   }
-  return body.reply
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() // keep any incomplete line for the next chunk
+
+    for (const line of lines) {
+      if (!line.trim()) continue
+      const event = JSON.parse(line)
+      if (event.type === 'error') {
+        throw new Error(event.error)
+      }
+      onEvent(event)
+    }
+  }
 }
 
 export default function App() {
@@ -23,6 +44,16 @@ export default function App() {
     setMessages((current) => [...current, { role, text }])
   }
 
+  function appendToken(text) {
+    setMessages((current) => {
+      const last = current[current.length - 1]
+      if (last && last.role === 'agent') {
+        return [...current.slice(0, -1), { ...last, text: last.text + text }]
+      }
+      return [...current, { role: 'agent', text }]
+    })
+  }
+
   async function handleSubmit(event) {
     event.preventDefault()
     const message = draft.trim()
@@ -32,7 +63,11 @@ export default function App() {
     setDraft('')
     setWaiting(true)
     try {
-      addMessage('agent', await askAgent(message))
+      await askAgent(message, (item) => {
+        if (item.type === 'token') {
+          appendToken(item.text)
+        }
+      })
     } catch (error) {
       addMessage('error', error.message)
     } finally {
